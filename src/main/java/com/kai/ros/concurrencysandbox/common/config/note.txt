@@ -1,0 +1,6 @@
+@ JpaAuditingConfig.java
+  註解說明：
+  @ 開啟 JPA Auditing 開關：common/config/JpaAuditingConfig.java
+    光寫 @CreatedDate 還不會自動填時間，
+    必須在設定類別加上 @EnableJpaAuditing 啟動監聽器
+    （獨立成設定檔的好處是未來寫純 Web 切片測試 @WebMvcTest 時不會因為缺少 JPA Bean 而報錯）。

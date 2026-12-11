@@ -1,0 +1,17 @@
+# 純技術共用（例外處理、BaseEntity 審計欄位、工具類）
+# 例如 BaseTimeEntity (@MappedSuperclass)
+
+@ BaseTimeEntity.java
+  註解說明：
+    @MappedSuperclass：告訴 JPA 這不是一張獨立資料表，而是把它的欄位直接「攤平合併」進繼承它的子表裡。
+
+    @EntityListeners(AuditingEntityListener.class)
+    搭配 @CreatedDate / @LastModifiedDate：在資料第一次 INSERT 時自動填入建立時間，
+    每次 UPDATE（例如庫存扣減）時自動更新修改時間，完全不用手動 setUpdatedAt(Instant.now())。
+
+@ JpaAuditingConfig.java
+  註解說明：
+  @ 開啟 JPA Auditing 開關：common/config/JpaAuditingConfig.java
+    光寫 @CreatedDate 還不會自動填時間，
+    必須在設定類別加上 @EnableJpaAuditing 啟動監聽器
+    （獨立成設定檔的好處是未來寫純 Web 切片測試 @WebMvcTest 時不會因為缺少 JPA Bean 而報錯）。

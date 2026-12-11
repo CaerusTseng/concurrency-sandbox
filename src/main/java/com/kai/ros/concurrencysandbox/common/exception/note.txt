@@ -1,0 +1,2 @@
+# 純技術共用（例外處理、BaseEntity 審計欄位、工具類）
+# 例如 BaseTimeEntity (@MappedSuperclass)
