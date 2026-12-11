@@ -39,4 +39,24 @@ public class CouponService {
 		couponStockRepository.save(stock);
 		claimRecordRepository.save(new CouponClaimRecord(couponId, userId));
 	}
+
+	/**
+	 * 【對照組 2】資料庫原子條件更新（不超賣、無鎖等待、零誤殺）
+	 */
+	@Transactional
+	public void claimWithAtomicUpdate(Long couponId, String userId) {
+		// 1. 檢查是否已領過
+		if (claimRecordRepository.existsByCouponIdAndUserId(couponId, userId)) {
+			throw new IllegalStateException("您已經領取過此優惠券");
+		}
+
+		// 2. 直接在資料庫層執行原子條件扣減，由 affectedRows 決定是否搶到
+		int updatedRows = couponStockRepository.decreaseStock(couponId);
+		if (updatedRows == 0) {
+			throw new IllegalStateException("優惠券已搶光");
+		}
+
+		// 3. 扣減成功才寫入領取明細
+		claimRecordRepository.save(new CouponClaimRecord(couponId, userId));
+	}
 }
