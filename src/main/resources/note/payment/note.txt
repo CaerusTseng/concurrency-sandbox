@@ -1,0 +1,89 @@
+【實驗二】銀行 PENDING 狀態補償與熔斷
+
+com.kai.ros.concurrencysandbox
+├── coupon/                  (已完成：高併發庫存與本地熔斷)
+└── payment/                 (第二個實驗模組：銀行超時對帳與排程補償)
+    ├── entity/
+    │   ├── PaymentOrder.java        (交易主檔，含狀態機與重試次數)
+    │   └── PaymentStatus.java       (狀態列舉：INIT, PENDING, SUCCESS, FAILED, MANUAL_REVIEW)
+    ├── repository/
+    │   └── PaymentOrderRepository.java (含原子狀態機推進 UPDATE)
+    ├── client/
+    │   └── MockBankGatewayClient.java  (模擬銀行扣款 API 與查單 API，可控制成功/失敗/超時)
+    ├── service/
+    │   └── PaymentService.java         (同步發起扣款 + 單筆查單補償核心邏輯)
+    └── scheduler/
+        └── PaymentReconcileScheduler.java (@Scheduled 定期撈取逾時 PENDING 單進行補償)
+
+
+核心狀態機與原子轉換設計（防併發重複入帳）
+    定義交易狀態的單向流轉規則，這是防止「背景排程」與「銀行主動 Notify 回調」同時撞進來造成重複入帳（Double Credit）的關鍵：
+        INIT（剛建立本地訂單，尚未發送給銀行）
+        PENDING（已送出或發生 Read Timeout，銀行端結果未知，等待對帳）
+        SUCCESS（終態：銀行確認扣款成功）
+        FAILED（終態：銀行明確拒絕，如餘額不足、帳號異常）
+        MANUAL_REVIEW（超過最大對帳次數仍查無結果，轉人工介入）
+
+關鍵： 排程查單更新狀態時，絕對不能用 findById 查出來 setStatus(SUCCESS) 再 save()，而是沿用第一個模組練熟的資料庫原子條件更新：
+    UPDATE payment_order
+    SET status = :newStatus, retry_count = retry_count + 1, updated_at = :now
+    WHERE order_no = :orderNo AND status = 'PENDING'
+
+    只要 updatedRows == 1，
+    才代表這條執行緒真正搶到「終結這筆 PENDING 訂單」的權限，接著才能執行後續加值或發券動作；
+    若 updatedRows == 0，
+    代表另一條執行緒（例如銀行的 Webhook Notify）已經先一步處理完畢，直接安靜退出即可。
+
+
+
+三個類別的開發順序與職責總覽
+建議按照「由外而內（被依賴者優先）」的順序實作：
+
+    第一棒：MockBankGatewayClient（外部銀行閘道模擬器）
+        職責： 模擬銀行端的「發起扣款 API」與「單筆交易狀態查詢 API」。
+        必須能精準模擬真實世界最棘手的狀況——「銀行端其實已經扣款成功並記帳，
+        但網路回傳封包超時（拋出 SocketTimeoutException）」，
+        這樣後續的對帳排程去查單時，才能查到真正的最終結果。
+
+            第一棒任務：MockBankGatewayClient 規格與設計重點
+            在 com.kai.ros.concurrencysandbox.payment.client 套件下建立 MockBankGatewayClient.java（加上 @Component），
+            並包含一個回傳結果的內部類別或 Record BankResponse。
+            需要實作的功能規格：
+                銀行端內部帳本（模擬銀行資料庫）：
+                    用一個執行緒安全的 Map<String, BankResponse>（如 ConcurrentHashMap）記住銀行端實際處理過的每筆 orderNo 結果，
+                    這樣當模擬「扣款 API 回傳超時」時，只要在拋出超時例外之前先把 SUCCESS 寫進這個 Map，
+                    之後排程來呼叫「查單 API」時就能查到這筆其實已經成功了。
+                模擬行為控制開關（方便後續寫 JUnit 測試驗證各種情境）：
+                    設計一個列舉或模式設定
+                    如 SimulationMode：NORMAL_SUCCESS、NORMAL_FAIL、TIMEOUT_BUT_BANK_SUCCESS、TIMEOUT_AND_BANK_PROCESSING，
+                    讓測試程式可以自由切換銀行當下的表現。
+
+                方法一：charge(String orderNo, String userId, BigDecimal amount)（發起扣款）
+                    依照目前的模擬模式決定行為：
+                        正常成功：
+                            產生一組銀行交易序號（如 "BANK_" + UUID...），存入銀行內部帳本並回傳成功結果。
+                        正常失敗（如餘額不足）：
+                            存入失敗結果並回傳失敗。
+                        超時但銀行其實已扣款（關鍵測試情境！）：
+                            先把 SUCCESS 與銀行交易序號寫入銀行內部帳本，
+                            然後主動 throw new RuntimeException(new SocketTimeoutException("Bank Read Timed Out"))
+                            （或直接拋出 SocketTimeoutException）。
+                        超時且銀行也還在處理中：
+                            銀行帳本裡先記為 PENDING（或先不寫入成功），
+                            然後同樣拋出超時例外（用來測試排程「指數退避重試」與「超過最大次數轉 MANUAL_REVIEW」）。
+                方法二：queryOrder(String orderNo)（銀行單筆查單 API）
+                    從銀行內部帳本查詢該 orderNo 的真實狀態並回傳（若查無紀錄則回傳「處理中 / 查無紀錄」狀態）。
+
+                用 switch 表達式搭配 yield：
+                    JDK 21 支援這種寫法，每個分支都會強制你回傳值或拋出例外，不會不小心漏掉 break 跑到下一個劇本。
+
+    第二棒：PaymentService（核心金流交易與單筆補償服務）
+        職責： 負責建立訂單、安全地把交易狀態推進到 PENDING 再呼叫銀行
+        （注意：呼叫外部銀行 HTTP/Socket API 絕對不能包在 @Transactional 資料庫交易裡面，
+        否則銀行一卡住，資料庫連線池就被占滿），
+        以及提供「單筆訂單對帳補償（reconcileOrder）」的方法，
+        透過原子更新 compareAndSetStatus 推進狀態。
+
+    第三棒：PaymentReconcileScheduler（@Scheduled 背景對帳排程器）
+        職責： 定期掃描資料庫中「狀態為 PENDING 且已到達 nextReconcileAt 時間」的懸疑訂單，
+        逐筆呼叫 PaymentService.reconcileOrder(...) 進行對帳補償（注意單筆失敗不能中斷整個批次迴圈）。
