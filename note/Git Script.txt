@@ -1,0 +1,81 @@
+================================================================================
+Git 常用與救火指令速查筆記（作者隔離、分支清理、歷史改寫、游離狀態修復）
+================================================================================
+
+【一、專案獨立設定作者資訊（公司與個人專案隔離）】
+--------------------------------------------------------------------------------
+# 1. 設定「僅限當前專案（--local）」的作者名稱與信箱（不影響全域 --global 設定）
+git config --local user.name "kairos"
+git config --local user.email "你的個人Email"
+
+# 2. 查看目前專案生效的本地設定
+git config --local user.name
+git config --local user.email
+
+
+【二、日常提交與推送】
+--------------------------------------------------------------------------------
+# 1. 檢查目前工作區修改狀態與所在分支
+git status
+
+# 2. 檢視最近幾筆 Commit 紀錄與作者資訊
+git log -n 5
+
+# 3. 將所有新增與修改的檔案加入暫存區、提交並推送到遠端 main
+git add .
+git commit -m "feat: 提交訊息"
+git push -u origin main
+
+
+【三、分支管理與清理（統一留 main、刪除多餘 master）】
+--------------------------------------------------------------------------------
+# 1. 查看本地與遠端所有分支（含 origin/HEAD 指向）
+git branch -a
+
+# 2. 切換回主幹分支 main
+git checkout main
+
+# 3. 將目前所在分支強制重新命名為 main
+git branch -M main
+
+# 4. 刪除本地殘留的 master 分支（-D 為強制刪除）
+git branch -D master
+
+# 5. 刪除遠端 GitHub 上的 master 分支
+# （註：若跳出 refusing to delete current branch，需先到 GitHub 網頁 Settings > Branches 將預設分支改為 main）
+git push origin --delete master
+
+# 6. 同步遠端預設分支指標（origin/HEAD）並清除本地已不存在的遠端追蹤快取
+git remote set-head origin -a
+git fetch --prune
+
+
+【四、修改已提交 Commit 的作者（改寫歷史）】
+--------------------------------------------------------------------------------
+# 情境 A：只修改「最新一筆」Commit 的作者並強制覆蓋遠端
+git commit --amend --reset-author --no-edit
+git push origin main --force
+
+# 情境 B：透過 rebase 批次重寫整條分支所有歷史 Commit 作者（適合純直線歷史）
+git rebase -r --root --exec "git commit --amend --no-edit --reset-author"
+git push origin main --force
+
+# 情境 C：透過 filter-branch 強制洗掉整條分支所有 Author 與 Committer（最徹底、PowerShell 友善）
+$env:FILTER_BRANCH_SQUELCH_WARNING=1
+git filter-branch -f --env-filter '
+export GIT_AUTHOR_NAME="暱稱"
+export GIT_AUTHOR_EMAIL="個人Email"
+export GIT_COMMITTER_NAME="暱稱"
+export GIT_COMMITTER_EMAIL="個人Email"
+' HEAD
+git push origin main --force
+
+
+【五、緊急救火：卡在 Rebase 半路或 Detached HEAD（斷頭游離狀態）】
+--------------------------------------------------------------------------------
+# 1. 中止卡住或失敗的 rebase 操作，回到執行前狀態
+git rebase --abort
+
+# 2. 放棄游離狀態，直接強制把本地 main 分支對齊遠端 origin/main 並切過去
+git checkout -B main origin/main
+================================================================================

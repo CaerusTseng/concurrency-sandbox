@@ -26,6 +26,9 @@ public class CouponStock extends BaseTimeEntity {
 	@Column(name = "REMAINING_STOCK", nullable = false)
 	private Integer remainingStock;
 
+	@Column(name = "COUPON_NAME", nullable = false)
+	private String couponName;
+
 	@Version
 	@Column(name = "VERSION", nullable = false)
 	private Integer version;

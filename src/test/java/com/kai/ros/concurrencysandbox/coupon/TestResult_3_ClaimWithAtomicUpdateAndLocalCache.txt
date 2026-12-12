@@ -1,0 +1,79 @@
+================================================================================
+對照組 3：JVM 本地記憶體快速熔斷標記（Local Sold-Out Cache）筆記
+================================================================================
+
+【一句話白話理解】
+一旦發現庫存被扣到 0，立刻在伺服器自己的記憶體（RAM）貼一張「今日已售罄」公告；
+後面衝進來的幾十萬人，在門口看到公告就直接請回，連資料庫大門都不用推開。
+
+--------------------------------------------------------------------------------
+一、為什麼純原子更新（對照組 2）還需要這道防線？
+--------------------------------------------------------------------------------
+1. 痛點分析：
+   - 雖然資料庫原子更新（UPDATE ... WHERE remaining_stock > 0）已經做到零超賣、零誤殺，
+     但在 50 萬次請求搶 10 張券的壓測下，總耗時仍高達 67,411 ms（約 67.4 秒）。
+   - 原因在於庫存第 10 毫秒歸零後，後面剩下的 499,990 個請求依然每個都去向 HikariCP
+     借資料庫連線、開啟交易並執行一次 SELECT 查詢，白白消耗大量資料庫連線與 I/O。
+
+2. 解決機制：
+   - 在 Service 層維護一個執行緒安全的記憶體集合：
+     private final Set<Long> soldOutCoupons = ConcurrentHashMap.newKeySet();
+   - 當某次 decreaseStock(couponId) 回傳 0（代表資料庫庫存已耗盡）時，立即將該
+     couponId 加入 soldOutCoupons。
+   - 後續請求進入方法的第一行先檢查 soldOutCoupons.contains(couponId)，若為 true
+     直接在奈秒級別拋出業務例外拒絕，零資料庫連線、零 SQL 查詢。
+
+--------------------------------------------------------------------------------
+二、關鍵工程地雷：交易邊界（Transaction Boundary）拆分
+--------------------------------------------------------------------------------
+- 錯誤寫法：直接在整個方法上掛 @Transactional，並在方法內第一行寫 if (soldOut)。
+  -> 原因：Spring AOP 代理在進入方法本體之前，就會先向連線池借連線並開啟交易
+     （SET autocommit=0），導致售罄後 49 萬筆請求依然在排隊搶 HikariCP 連線池。
+- 正確寫法：外層入口方法「不加 @Transactional」，先過記憶體熔斷檢查；確認尚未售罄後，
+  再透過 TransactionTemplate（或呼叫另一支獨立 Bean 的 @Transactional 方法）開啟交易。
+
+--------------------------------------------------------------------------------
+三、Spring Boot 標準實作範例
+--------------------------------------------------------------------------------
+private final Set<Long> soldOutCoupons = ConcurrentHashMap.newKeySet();
+private final TransactionTemplate transactionTemplate;
+
+public void claimWithAtomicUpdateAndLocalCache(Long couponId, String userId) {
+    // 第一道防線：交易開啟前先查 JVM 記憶體標記，已售罄直接秒回
+    if (soldOutCoupons.contains(couponId)) {
+        throw new IllegalStateException("優惠券已搶光（JVM 本地熔斷）");
+    }
+
+    // 確認尚未售罄，才開啟資料庫交易
+    transactionTemplate.executeWithoutResult(status -> {
+        if (soldOutCoupons.contains(couponId)) {
+            throw new IllegalStateException("優惠券已搶光（JVM 本地熔斷）");
+        }
+
+        if (claimRecordRepository.existsByCouponIdAndUserId(couponId, userId)) {
+            throw new IllegalStateException("您已經領取過此優惠券");
+        }
+
+        int updatedRows = couponStockRepository.decreaseStock(couponId);
+        if (updatedRows == 0) {
+            soldOutCoupons.add(couponId); // 偵測歸零，立刻寫入本地售罄標記
+            throw new IllegalStateException("優惠券已搶光");
+        }
+
+        claimRecordRepository.save(new CouponClaimRecord(couponId, userId));
+    });
+}
+
+--------------------------------------------------------------------------------
+四、實測數據與分散式多機環境限制
+--------------------------------------------------------------------------------
+1. 本地壓測成效（500,000 次請求 / 200 執行緒）：
+   - 總耗時從 67,411 ms 降至 1,603 ms（效能提升超過 42 倍，吞吐量約 31.1 萬 req/s）。
+   - 成功 10 人 / 失敗 499,990 人 / 剩餘庫存 0。
+
+2. 多機部署（Cluster）注意事項：
+   - 狀態隔離：單台 JVM 寫入的售罄標記不會自動同步到其他節點；其他節點會在各自打一次
+     decreaseStock 回傳 0 後陸續掛上標記（對資料正確性無影響，僅多承受少量 DB 查詢）。
+   - 中途補貨失效問題：若營運在後台手動追加庫存，必須透過 Redis Pub/Sub 或訊息佇列
+     廣播通知所有應用節點執行 soldOutCoupons.remove(couponId)，否則節點會持續誤判售罄。
+================================================================================

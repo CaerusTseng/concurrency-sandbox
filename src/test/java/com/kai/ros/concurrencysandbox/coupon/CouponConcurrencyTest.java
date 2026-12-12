@@ -34,9 +34,16 @@ class CouponConcurrencyTest {
 		claimRecordRepository.deleteAll();
 		couponStockRepository.deleteAll();
 
-		// 建立一個總量只有 10 張的優惠券活動
-		CouponStock coupon = couponStockRepository.save(new CouponStock("限量10張測試券", 10));
-		testCouponId = coupon.getId();
+		// 建立 Coupon 優惠券活動
+        CouponStock stock = new CouponStock();
+        stock.setCouponName("雙12限時限量神券");
+        stock.setTitle("雙12限時限量神券"); // 補上這個 NOT NULL 欄位
+        stock.setTotalStock(10);
+        stock.setRemainingStock(10);
+        testCouponId = couponStockRepository.save(stock).getId();
+
+        // 每次重建測試庫存時，同步清除 JVM 記憶體裡的售罄標記
+        couponService.clearSoldOutFlag(testCouponId);
 	}
 
 	@Test
@@ -142,4 +149,114 @@ class CouponConcurrencyTest {
 		System.out.println("資料庫領取明細總筆數：" + claimRecordRepository.count());
 		System.out.println("=========================================");
 	}
+
+    @Test
+    @DisplayName("50萬次請求高併發壓測 - 加上 JVM 售罄標記")
+    void testClaimWithAtomicUpdateAndLocalCache() throws InterruptedException {
+
+        int totalRequests = 500_000;
+        int concurrency = 200; // 同時併發的執行緒數量
+
+        AtomicInteger successCount;
+        AtomicInteger failCount;
+        long startTime;
+        try (ExecutorService executor = Executors.newFixedThreadPool(concurrency)) {
+            CountDownLatch readyLatch = new CountDownLatch(concurrency);
+            CountDownLatch startLatch = new CountDownLatch(1);
+            CountDownLatch doneLatch = new CountDownLatch(totalRequests);
+
+            successCount = new AtomicInteger(0);
+            failCount = new AtomicInteger(0);
+
+            startTime = System.currentTimeMillis();
+
+            for (int i = 1; i <= totalRequests; i++) {
+                final String userId = "USER_" + i;
+                executor.submit(() -> {
+                    try {
+                        readyLatch.countDown();
+                        startLatch.await();
+
+                        couponService.claimWithAtomicUpdateAndLocalCache(testCouponId, userId);
+                        successCount.incrementAndGet();
+                    } catch (Exception e) {
+                        failCount.incrementAndGet();
+                    } finally {
+                        doneLatch.countDown();
+                    }
+                });
+            }
+
+            readyLatch.await();
+            startLatch.countDown();
+            doneLatch.await();
+            executor.shutdown();
+        }
+
+        long elapsedMs = System.currentTimeMillis() - startTime;
+        CouponStock finalStock = couponStockRepository.findById(testCouponId).orElseThrow();
+
+        System.out.println("=========================================");
+        System.out.println("總請求數：" + totalRequests + " | 併發執行緒：" + concurrency);
+        System.out.println("總耗時：" + elapsedMs + " ms");
+        System.out.println("成功搶到人數：" + successCount.get());
+        System.out.println("失敗人數：" + failCount.get());
+        System.out.println("資料庫最終剩餘庫存：" + finalStock.getRemainingStock());
+        System.out.println("資料庫領取明細總筆數：" + claimRecordRepository.count());
+        System.out.println("=========================================");
+    }
+
+
+
+    @Test
+    @DisplayName("50萬次請求高併發壓測 - JVM 售罄標記 + 無 StackTrace 輕量例外")
+    void testClaimWithFastException() throws InterruptedException {
+        int totalRequests = 500_000;
+        int concurrency = 200;
+
+        AtomicInteger successCount = new AtomicInteger(0);
+        AtomicInteger failCount = new AtomicInteger(0);
+        long startTime;
+
+        try (ExecutorService executor = Executors.newFixedThreadPool(concurrency)) {
+            CountDownLatch readyLatch = new CountDownLatch(concurrency);
+            CountDownLatch startLatch = new CountDownLatch(1);
+            CountDownLatch doneLatch = new CountDownLatch(totalRequests);
+
+            startTime = System.currentTimeMillis();
+
+            for (int i = 1; i <= totalRequests; i++) {
+                final String userId = "USER_" + i;
+                executor.submit(() -> {
+                    try {
+                        readyLatch.countDown();
+                        startLatch.await();
+
+                        couponService.claimWithFastException(testCouponId, userId);
+                        successCount.incrementAndGet();
+                    } catch (Exception e) {
+                        failCount.incrementAndGet();
+                    } finally {
+                        doneLatch.countDown();
+                    }
+                });
+            }
+
+            readyLatch.await();
+            startLatch.countDown();
+            doneLatch.await();
+        }
+
+        long elapsedMs = System.currentTimeMillis() - startTime;
+        CouponStock finalStock = couponStockRepository.findById(testCouponId).orElseThrow();
+
+        System.out.println("=========================================");
+        System.out.println("總請求數：" + totalRequests + " | 併發執行緒：" + concurrency);
+        System.out.println("總耗時：" + elapsedMs + " ms");
+        System.out.println("成功搶到人數：" + successCount.get());
+        System.out.println("失敗人數：" + failCount.get());
+        System.out.println("資料庫最終剩餘庫存：" + finalStock.getRemainingStock());
+        System.out.println("資料庫領取明細總筆數：" + claimRecordRepository.count());
+        System.out.println("=========================================");
+    }
 }
