@@ -8,11 +8,9 @@ import com.kai.ros.concurrencysandbox.payment.repository.PaymentOrderRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.annotation.Transactional;
 
 import java.math.BigDecimal;
 import java.time.Instant;
-import java.time.temporal.ChronoUnit;
 import java.util.UUID;
 
 @Slf4j
@@ -47,34 +45,67 @@ public class PaymentService {
                         orderNo, PaymentStatus.PENDING, PaymentStatus.SUCCESS, response.bankTxId(), null);
                 case "FAILED" -> paymentOrderTxService.transitStatus(
                         orderNo, PaymentStatus.PENDING, PaymentStatus.FAILED, response.bankTxId(), response.message());
-                default -> log.info("訂單 [{}] 銀行回覆狀態為 {}，維持 PENDING 等待排程對帳", orderNo, response.status());
+                default ->
+                        log.info("訂單 [{}] 銀行回覆狀態為 {}，維持 PENDING 等待排程對帳", orderNo, response.status());
             }
 
         } catch (Exception ex) {
             // TODO 2: 發生網路超時（SocketTimeoutException）或未知連線異常！
             // 絕對不能直接把訂單改成 FAILED！
             // 記錄 warn log，讓訂單保持 PENDING 狀態，交由後續背景排程對帳補償，直到有確定狀態才 update
+            log.warn("訂單 [{}] 呼叫銀行 API 發生異常，維持 PENDING 等待背景排程對帳", orderNo, ex);
         }
 
         return orderRepository.findByOrderNo(orderNo).orElse(order);
     }
 
     /**
-     * 2. 單筆訂單對帳補償（供 @Scheduled 背景排程呼叫）
+     * 2. 單筆訂單對帳補償（供 @Scheduled 背景排程呼叫，不加 @Transactional 避免查單 I/O 占用 DB 連線）
      */
     public void reconcileOrder(PaymentOrder order) {
         String orderNo = order.getOrderNo();
 
-        // Step 1: 向銀行查詢該筆訂單的真實狀態
+        // Step 1: 向銀行查詢該筆訂單的真實狀態（外部網路 I/O，在交易外執行）
         BankResponse queryResp = bankClient.queryOrder(orderNo);
+        String bankStatus = queryResp != null ? queryResp.status() : "PENDING";
 
-        // TODO 3: 根據銀行查單結果進行狀態機推進：
-        // - 若銀行回傳 "SUCCESS"：呼叫 orderRepository.compareAndSetStatus(...) 將 PENDING 改為 SUCCESS，並填入 bankTxId
-        // - 若銀行回傳 "FAILED"：呼叫 orderRepository.compareAndSetStatus(...) 將 PENDING 改為 FAILED，並填入 failReason
-        // - 若銀行仍回傳 "PENDING"（還在處理中）：
-        //     * 檢查 order.getRetryCount() + 1 是否已達 MAX_RECONCILE_RETRIES：
-        //         - 已達上限：將狀態改為 PaymentStatus.MANUAL_REVIEW（failReason 寫入 "超過最大對帳次數仍未明"）
-        //         - 未達上限：呼叫 orderRepository.scheduleNextReconcile(...) 推進重試次數與下次時間（例如指數退避：now + 2^(retry+1) 秒）
+        // Step 2: 根據銀行查單結果進行原子狀態機推進（透過 TxService 開啟短交易）
+        switch (bankStatus) {
+            case "SUCCESS" -> {
+                boolean updated = paymentOrderTxService.transitStatus(
+                        orderNo, PaymentStatus.PENDING, PaymentStatus.SUCCESS, queryResp.bankTxId(), null);
+                if (updated) {
+                    log.info("對帳補償成功：訂單 [{}] 已確認扣款成功，銀行序號：{}", orderNo, queryResp.bankTxId());
+                }
+            }
+            case "FAILED" -> {
+                boolean updated = paymentOrderTxService.transitStatus(
+                        orderNo, PaymentStatus.PENDING, PaymentStatus.FAILED, null, queryResp.message());
+                if (updated) {
+                    log.info("對帳補償完成：訂單 [{}] 銀行確認失敗，原因：{}", orderNo, queryResp.message());
+                }
+            }
+            default -> {
+                // 銀行仍回傳 PENDING 或未知狀態：判斷重試次數是否已達上限
+                int nextRetryCount = order.getRetryCount() + 1;
+                if (nextRetryCount >= MAX_RECONCILE_RETRIES) {
+                    String reason = "超過最大對帳次數(" + MAX_RECONCILE_RETRIES + ")仍未明，最後銀行訊息：" +
+                            (queryResp != null ? queryResp.message() : "無回應");
+                    boolean updated = paymentOrderTxService.transitStatus(
+                            orderNo, PaymentStatus.PENDING, PaymentStatus.MANUAL_REVIEW, null, reason);
+                    if (updated) {
+                        log.error("對帳達上限轉人工：訂單 [{}] 已轉為 MANUAL_REVIEW", orderNo);
+                    }
+                } else {
+                    // 指數退避：第 1 次重試失敗延後 2 秒、第 2 次延後 4 秒...
+                    long backoffSeconds = (long) Math.pow(2, nextRetryCount);
+                    Instant nextReconcileAt = Instant.now().plusSeconds(backoffSeconds);
+                    paymentOrderTxService.scheduleNextReconcile(orderNo, nextReconcileAt);
+                    log.info("訂單 [{}] 銀行仍在處理中，累計重試 {} 次，預計 {} 秒後再次對帳",
+                            orderNo, nextRetryCount, backoffSeconds);
+                }
+            }
+        }
     }
 
 
